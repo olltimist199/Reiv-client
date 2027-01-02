@@ -127,6 +127,82 @@ public:
 	FDataProcessor m_DataProcessor;
 };
 
+// Decompress directly into the final data buffer, bounding temporary input memory
+// independently of the compressed block size.
+static bool ReadCompressedData(IOHANDLE File, unsigned DataSize, void *pOutput, unsigned OutputSize, int Index)
+{
+	z_stream Stream = {};
+	int Result = inflateInit(&Stream);
+	if(Result != Z_OK)
+	{
+		log_error("datafile", "failed to initialize decompression. index=%d result=%d", Index, Result);
+		return false;
+	}
+
+	Bytef aInput[64 * 1024];
+	Bytef OverflowByte;
+	unsigned ActualDataSize = 0;
+	bool ReadFailed = false;
+	const auto ReadInput = [&]() {
+		const unsigned ToRead = std::min(DataSize - ActualDataSize, (unsigned)sizeof(aInput));
+		const unsigned Read = io_read(File, aInput, ToRead);
+		ActualDataSize += Read;
+		ReadFailed = Read != ToRead;
+		return Read;
+	};
+
+	Stream.next_out = static_cast<Bytef *>(pOutput);
+	Stream.avail_out = OutputSize;
+	while(Result == Z_OK)
+	{
+		if(Stream.avail_in == 0 && ActualDataSize < DataSize)
+		{
+			const unsigned Read = ReadInput();
+			if(ReadFailed)
+				break;
+			Stream.next_in = aInput;
+			Stream.avail_in = Read;
+		}
+
+		// Allow inflate to consume the stream trailer when the output is exactly full.
+		// Additional decompressed bytes must not be written past the output allocation.
+		if(Stream.avail_out == 0)
+		{
+			Stream.next_out = &OverflowByte;
+			Stream.avail_out = 1;
+		}
+		Result = inflate(&Stream, Z_NO_FLUSH);
+		if(Stream.total_out > OutputSize)
+		{
+			Result = Z_BUF_ERROR;
+			break;
+		}
+	}
+
+	const unsigned long UncompressedSize = Stream.total_out;
+	inflateEnd(&Stream);
+
+	// uncompress accepts trailing input, but the old reader still required all
+	// declared compressed bytes to be readable.
+	if(Result == Z_STREAM_END && UncompressedSize == OutputSize)
+	{
+		while(ActualDataSize < DataSize && !ReadFailed)
+			ReadInput();
+	}
+
+	if(ReadFailed)
+	{
+		log_error("datafile", "truncation error. could not read all compressed data. index=%d wanted=%d got=%d", Index, DataSize, ActualDataSize);
+		return false;
+	}
+	if(Result != Z_STREAM_END || UncompressedSize != OutputSize)
+	{
+		log_error("datafile", "failed to uncompress data. index=%d result=%d wanted=%d got=%lu", Index, Result, OutputSize, UncompressedSize);
+		return false;
+	}
+	return true;
+}
+
 class CDatafile
 {
 public:
@@ -221,44 +297,22 @@ public:
 				return nullptr;
 			}
 
-			// read the compressed data
-			void *pCompressedData = malloc(DataSize);
-			if(pCompressedData == nullptr)
+			if(io_seek(m_File, m_DataStartOffset + m_Info.m_pDataOffsets[Index], EIoSeekOrigin::START) != 0)
 			{
-				log_error("datafile", "out of memory. could not allocate memory for compressed data. index=%d size=%d", Index, DataSize);
-				m_ppDataPtrs[Index] = nullptr;
-				m_pDataSizes[Index] = -1;
-				return nullptr;
-			}
-			unsigned ActualDataSize = 0;
-			if(io_seek(m_File, m_DataStartOffset + m_Info.m_pDataOffsets[Index], EIoSeekOrigin::START) == 0)
-			{
-				ActualDataSize = io_read(m_File, pCompressedData, DataSize);
-			}
-			if(DataSize != ActualDataSize)
-			{
-				log_error("datafile", "truncation error. could not read all compressed data. index=%d wanted=%d got=%d", Index, DataSize, ActualDataSize);
-				free(pCompressedData);
-				m_ppDataPtrs[Index] = nullptr;
+				log_error("datafile", "could not seek to compressed data. index=%d", Index);
 				m_pDataSizes[Index] = -1;
 				return nullptr;
 			}
 
-			// decompress the data
-			m_ppDataPtrs[Index] = static_cast<char *>(malloc(OriginalUncompressedSize));
+			m_ppDataPtrs[Index] = malloc(OriginalUncompressedSize);
 			if(m_ppDataPtrs[Index] == nullptr)
 			{
-				free(pCompressedData);
 				log_error("datafile", "out of memory. could not allocate memory for uncompressed data. index=%d size=%d", Index, OriginalUncompressedSize);
 				m_pDataSizes[Index] = -1;
 				return nullptr;
 			}
-			unsigned long UncompressedSize = OriginalUncompressedSize;
-			const int Result = uncompress(static_cast<Bytef *>(m_ppDataPtrs[Index]), &UncompressedSize, static_cast<Bytef *>(pCompressedData), DataSize);
-			free(pCompressedData);
-			if(Result != Z_OK || UncompressedSize != OriginalUncompressedSize)
+			if(!ReadCompressedData(m_File, DataSize, m_ppDataPtrs[Index], OriginalUncompressedSize, Index))
 			{
-				log_error("datafile", "failed to uncompress data. index=%d result=%d wanted=%d got=%ld", Index, Result, OriginalUncompressedSize, UncompressedSize);
 				free(m_ppDataPtrs[Index]);
 				m_ppDataPtrs[Index] = nullptr;
 				m_pDataSizes[Index] = -1;
