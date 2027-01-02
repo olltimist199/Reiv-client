@@ -1485,6 +1485,18 @@ public:
 	{
 		const unsigned OldRenderFlags = m_RenderFlags;
 		m_RenderFlags |= TEXT_RENDER_FLAG_ONE_TIME_USE;
+
+		// Measurement uses the same layout code, but does not need a registered
+		// container, a usage token or graphics-resource cleanup.
+		if((pCursor->m_Flags & TEXTFLAG_RENDER) == 0)
+		{
+			STextContainer TextContainer;
+			TextContainer.m_RenderFlags = ContainerRenderFlags(pCursor);
+			AppendTextContainerImpl(TextContainer, pCursor, pText, Length);
+			m_RenderFlags = OldRenderFlags;
+			return;
+		}
+
 		STextContainerIndex TextCont;
 		CreateTextContainer(TextCont, pCursor, pText, Length);
 		m_RenderFlags = OldRenderFlags;
@@ -1500,11 +1512,18 @@ public:
 		}
 	}
 
+	unsigned ContainerRenderFlags(const CTextCursor *pCursor) const
+	{
+		return pCursor->m_LineWidth <= 0.0f ? m_RenderFlags | ETextRenderFlags::TEXT_RENDER_FLAG_NO_FIRST_CHARACTER_X_BEARING | ETextRenderFlags::TEXT_RENDER_FLAG_NO_LAST_CHARACTER_ADVANCE : m_RenderFlags;
+	}
+
 	bool CreateTextContainer(STextContainerIndex &TextContainerIndex, CTextCursor *pCursor, const char *pText, int Length = -1) override
 	{
 		dbg_assert(!TextContainerIndex.Valid(), "Text container index was not cleared.");
 
 		TextContainerIndex.Reset();
+		if(!TextContainerIndex.m_UseCount)
+			TextContainerIndex.m_UseCount = std::make_shared<STextContainerUsages>();
 		TextContainerIndex.m_Index = GetFreeTextContainerIndex();
 
 		CScreenRect ScreenRect = Graphics()->GetScreen();
@@ -1518,12 +1537,9 @@ public:
 		TextContainer.m_Y = pCursor->m_Y;
 		TextContainer.m_Flags = pCursor->m_Flags;
 
-		if(pCursor->m_LineWidth <= 0.0f)
-			TextContainer.m_RenderFlags = m_RenderFlags | ETextRenderFlags::TEXT_RENDER_FLAG_NO_FIRST_CHARACTER_X_BEARING | ETextRenderFlags::TEXT_RENDER_FLAG_NO_LAST_CHARACTER_ADVANCE;
-		else
-			TextContainer.m_RenderFlags = m_RenderFlags;
+		TextContainer.m_RenderFlags = ContainerRenderFlags(pCursor);
 
-		AppendTextContainer(TextContainerIndex, pCursor, pText, Length);
+		AppendTextContainerImpl(TextContainer, pCursor, pText, Length);
 
 		const bool IsRendered = (pCursor->m_Flags & TEXTFLAG_RENDER) != 0;
 
@@ -1553,7 +1569,11 @@ public:
 
 	void AppendTextContainer(STextContainerIndex TextContainerIndex, CTextCursor *pCursor, const char *pText, int Length = -1) override
 	{
-		STextContainer &TextContainer = GetTextContainer(TextContainerIndex);
+		AppendTextContainerImpl(GetTextContainer(TextContainerIndex), pCursor, pText, Length);
+	}
+
+	void AppendTextContainerImpl(STextContainer &TextContainer, CTextCursor *pCursor, const char *pText, int Length)
+	{
 		str_append(TextContainer.m_aDebugText, pText);
 
 		CScreenRect ScreenRect = Graphics()->GetScreen();
