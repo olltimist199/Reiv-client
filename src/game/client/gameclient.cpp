@@ -3374,27 +3374,37 @@ void CGameClient::OnNewSnapshot(bool DummySwapped)
 	};
 	std::stable_sort(m_Snap.m_apInfoByScore, m_Snap.m_apInfoByScore + MAX_CLIENTS, SortByTimeScore);
 
-	// sort player infos by DDRace Team (and score between)
-	int Index = 0;
-	for(int Team = TEAM_FLOCK; Team < NUM_DDRACE_TEAMS; ++Team)
-	{
-		for(int i = 0; i < MAX_CLIENTS && Index < MAX_CLIENTS; ++i)
+	// Group by DDRace team with a stable counting pass. The source order
+	// (score or name) is retained within each team, without scanning all
+	// players once for every possible team.
+	const auto GroupByDDTeam = [this](const auto &apSorted, auto &apGrouped) {
+		int aTeamOffsets[NUM_DDRACE_TEAMS] = {};
+		int aPlayerTeams[MAX_CLIENTS];
+		for(int i = 0; i < MAX_CLIENTS; ++i)
 		{
-			if(m_Snap.m_apInfoByScore[i] && m_Teams.Team(m_Snap.m_apInfoByScore[i]->m_ClientId) == Team)
-				m_Snap.m_apInfoByDDTeamScore[Index++] = m_Snap.m_apInfoByScore[i];
+			const int Team = apSorted[i] ? m_Teams.Team(apSorted[i]->m_ClientId) : -1;
+			aPlayerTeams[i] = Team;
+			if(Team >= TEAM_FLOCK && Team < NUM_DDRACE_TEAMS)
+				++aTeamOffsets[Team];
 		}
-	}
 
-	// sort player infos by DDRace Team (and name between)
-	Index = 0;
-	for(int Team = TEAM_FLOCK; Team < NUM_DDRACE_TEAMS; ++Team)
-	{
-		for(int i = 0; i < MAX_CLIENTS && Index < MAX_CLIENTS; ++i)
+		int Index = 0;
+		for(int &Offset : aTeamOffsets)
 		{
-			if(m_Snap.m_apInfoByName[i] && m_Teams.Team(m_Snap.m_apInfoByName[i]->m_ClientId) == Team)
-				m_Snap.m_apInfoByDDTeamName[Index++] = m_Snap.m_apInfoByName[i];
+			const int Count = Offset;
+			Offset = Index;
+			Index += Count;
 		}
-	}
+
+		for(int i = 0; i < MAX_CLIENTS; ++i)
+		{
+			const int Team = aPlayerTeams[i];
+			if(Team >= TEAM_FLOCK && Team < NUM_DDRACE_TEAMS)
+				apGrouped[aTeamOffsets[Team]++] = apSorted[i];
+		}
+	};
+	GroupByDDTeam(m_Snap.m_apInfoByScore, m_Snap.m_apInfoByDDTeamScore);
+	GroupByDDTeam(m_Snap.m_apInfoByName, m_Snap.m_apInfoByDDTeamName);
 
 	if(ServerInfo.m_aGameType[0] != '0')
 	{
