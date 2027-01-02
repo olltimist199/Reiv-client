@@ -3,6 +3,7 @@
 #include <base/bytes.h>
 #include <base/dbg.h>
 #include <base/fs.h>
+#include <base/hash_ctxt.h>
 #include <base/io.h>
 #include <base/log.h>
 #include <base/math.h>
@@ -21,6 +22,7 @@
 #include "demo.h"
 #include "network.h"
 #include "snapshot.h"
+#include "uuid_manager.h"
 
 const CUuid SHA256_EXTENSION =
 	{{0x6b, 0xe6, 0xda, 0x4a, 0xce, 0xbd, 0x38, 0x0c,
@@ -852,8 +854,9 @@ unsigned char *CDemoPlayer::GetMapData(IStorage *pStorage)
 	if(CurSeek < 0 || io_seek(m_File, m_MapOffset, EIoSeekOrigin::START) != 0)
 		return nullptr;
 	unsigned char *pMapData = (unsigned char *)malloc(m_MapInfo.m_Size);
-	if(io_read(m_File, pMapData, m_MapInfo.m_Size) != m_MapInfo.m_Size ||
-		io_seek(m_File, CurSeek, EIoSeekOrigin::START) != 0)
+	const bool ReadSuccess = pMapData && io_read(m_File, pMapData, m_MapInfo.m_Size) == m_MapInfo.m_Size;
+	const bool SeekSuccess = io_seek(m_File, CurSeek, EIoSeekOrigin::START) == 0;
+	if(!ReadSuccess || !SeekSuccess)
 	{
 		free(pMapData);
 		return nullptr;
@@ -863,42 +866,66 @@ unsigned char *CDemoPlayer::GetMapData(IStorage *pStorage)
 
 bool CDemoPlayer::ExtractMap(IStorage *pStorage)
 {
-	unsigned char *pMapData = GetMapData(pStorage);
-	if(!pMapData)
+	if(!m_MapInfo.m_Size)
 		return false;
 
-	// handle sha256
-	std::optional<SHA256_DIGEST> Sha256;
-	if(m_Info.m_Header.m_Version >= gs_Sha256Version)
-	{
-		Sha256 = m_MapInfo.m_Sha256;
-		dbg_assert(Sha256.has_value(), "SHA256 missing for version %d demo", m_Info.m_Header.m_Version);
-	}
-	else
-	{
-		Sha256 = sha256(pMapData, m_MapInfo.m_Size);
-		m_MapInfo.m_Sha256 = Sha256;
-	}
+	const int64_t CurSeek = io_tell(m_File);
+	if(CurSeek < 0)
+		return false;
 
-	// construct name
-	char aSha[SHA256_MAXSTRSIZE], aMapFilename[IO_MAX_PATH_LENGTH];
-	sha256_str(Sha256.value(), aSha, sizeof(aSha));
-	str_format(aMapFilename, sizeof(aMapFilename), "downloadedmaps/%s_%s.map", m_Info.m_Header.m_aMapName, aSha);
+	const bool LegacyDemo = m_Info.m_Header.m_Version < gs_Sha256Version;
+	if(!LegacyDemo)
+		dbg_assert(m_MapInfo.m_Sha256.has_value(), "SHA256 missing for version %d demo", m_Info.m_Header.m_Version);
 
-	// save map
-	IOHANDLE MapFile = pStorage->OpenFile(aMapFilename, IOFLAG_WRITE, IStorage::TYPE_SAVE);
+	// Extract to a unique temporary file, so a failed read/write never publishes
+	// a partial map and concurrent demo editing jobs do not share a temporary file.
+	char aUuid[UUID_MAXSTRSIZE], aTempFilename[IO_MAX_PATH_LENGTH];
+	FormatUuid(RandomUuid(), aUuid, sizeof(aUuid));
+	str_format(aTempFilename, sizeof(aTempFilename), "downloadedmaps/demo-map-%s.tmp", aUuid);
+	IOHANDLE MapFile = pStorage->OpenFile(aTempFilename, IOFLAG_WRITE, IStorage::TYPE_SAVE);
 	if(!MapFile)
-	{
-		free(pMapData);
 		return false;
+
+	SHA256_CTX Sha256Context;
+	if(LegacyDemo)
+		sha256_init(&Sha256Context);
+
+	bool Success = io_seek(m_File, m_MapOffset, EIoSeekOrigin::START) == 0;
+	unsigned Remaining = m_MapInfo.m_Size;
+	unsigned char aBuffer[64 * 1024];
+	while(Success && Remaining > 0)
+	{
+		const unsigned ChunkSize = std::min(Remaining, (unsigned)sizeof(aBuffer));
+		if(io_read(m_File, aBuffer, ChunkSize) != ChunkSize ||
+			io_write(MapFile, aBuffer, ChunkSize) != ChunkSize)
+		{
+			Success = false;
+			break;
+		}
+		if(LegacyDemo)
+			sha256_update(&Sha256Context, aBuffer, ChunkSize);
+		Remaining -= ChunkSize;
 	}
 
-	io_write(MapFile, pMapData, m_MapInfo.m_Size);
-	io_close(MapFile);
+	if(io_close(MapFile) != 0)
+		Success = false;
+	if(io_seek(m_File, CurSeek, EIoSeekOrigin::START) != 0)
+		Success = false;
 
-	// free data
-	free(pMapData);
-	return true;
+	if(Success)
+	{
+		if(LegacyDemo)
+			m_MapInfo.m_Sha256 = sha256_finish(&Sha256Context);
+
+		char aSha[SHA256_MAXSTRSIZE], aMapFilename[IO_MAX_PATH_LENGTH];
+		sha256_str(m_MapInfo.m_Sha256.value(), aSha, sizeof(aSha));
+		str_format(aMapFilename, sizeof(aMapFilename), "downloadedmaps/%s_%s.map", m_Info.m_Header.m_aMapName, aSha);
+		if(pStorage->RenameFile(aTempFilename, aMapFilename, IStorage::TYPE_SAVE))
+			return true;
+	}
+
+	pStorage->RemoveFile(aTempFilename, IStorage::TYPE_SAVE);
+	return false;
 }
 
 int64_t CDemoPlayer::Time()
