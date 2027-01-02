@@ -43,15 +43,18 @@ void CNetChunk::AssertSizeSanity() const
 void CPacketChunkUnpacker::FeedPacket(const NETADDR &Addr, const CNetPacketConstruct &Packet, CNetConnection *pConnection, int ClientId)
 {
 	dbg_assert(!m_Valid, "Chunk unpacker is already unpacking");
+	dbg_assert((Packet.m_Flags & (NET_PACKETFLAG_CONNLESS | NET_PACKETFLAG_CONTROL)) == 0 && Packet.m_DataSize > 0 && (size_t)Packet.m_DataSize <= sizeof(Packet.m_aChunkData) && Packet.m_NumChunks > 0,
+		"Invalid packet for chunk unpacker: flags=%d size=%d chunks=%d", Packet.m_Flags, Packet.m_DataSize, Packet.m_NumChunks);
 	m_Valid = true;
 	m_Addr = Addr;
 	m_pConnection = pConnection;
 	m_ClientId = ClientId;
 	m_CurrentChunk = 0;
 	m_CurrentOffset = 0;
-	m_Data = Packet;
-	dbg_assert((m_Data.m_Flags & (NET_PACKETFLAG_CONNLESS | NET_PACKETFLAG_CONTROL)) == 0 && m_Data.m_DataSize > 0 && m_Data.m_NumChunks > 0,
-		"Invalid packet for chunk unpacker: flags=%d size=%d chunks=%d", m_Data.m_Flags, m_Data.m_DataSize, m_Data.m_NumChunks);
+	// Only copy the payload and metadata used by the unpacker.
+	m_Data.m_NumChunks = Packet.m_NumChunks;
+	m_Data.m_DataSize = Packet.m_DataSize;
+	mem_copy(m_Data.m_aChunkData, Packet.m_aChunkData, Packet.m_DataSize);
 }
 
 bool CPacketChunkUnpacker::UnpackNextChunk(CNetChunk *pChunk)
@@ -72,7 +75,8 @@ bool CPacketChunkUnpacker::UnpackNextChunk(CNetChunk *pChunk)
 		}
 
 		// the chunk header is two bytes, three for vital chunks
-		if(m_CurrentOffset + 2 > m_Data.m_DataSize)
+		const int Remaining = m_Data.m_DataSize - m_CurrentOffset;
+		if(Remaining < 2 || (((m_Data.m_aChunkData[m_CurrentOffset] >> 6) & NET_CHUNKFLAG_VITAL) != 0 && Remaining < 3))
 		{
 			m_Valid = false;
 			return false;
@@ -84,7 +88,7 @@ bool CPacketChunkUnpacker::UnpackNextChunk(CNetChunk *pChunk)
 		unsigned char *pData = Header.Unpack(&m_Data.m_aChunkData[m_CurrentOffset], HeaderSplit);
 		m_CurrentChunk++;
 
-		if(pData + Header.m_Size > pEnd)
+		if(Header.m_Size > pEnd - pData)
 		{
 			m_Valid = false;
 			return false;
