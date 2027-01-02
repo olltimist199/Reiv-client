@@ -47,7 +47,7 @@ public:
 	CDemoRecorder() = default;
 	~CDemoRecorder() override;
 
-	int Start(IStorage *pStorage, const char *pFilename, const char *pNetversion, const char *pMap, const SHA256_DIGEST &Sha256, unsigned MapCrc, const char *pType, unsigned MapSize, unsigned char *pMapData, IOHANDLE MapFile, DEMOFUNC_FILTER pfnFilter, void *pUser);
+	int Start(IStorage *pStorage, const char *pFilename, const char *pNetversion, const char *pMap, const SHA256_DIGEST &Sha256, unsigned MapCrc, const char *pType, unsigned MapSize, unsigned char *pMapData, IOHANDLE MapFile, DEMOFUNC_FILTER pfnFilter, void *pUser, std::optional<int64_t> MapOffset = std::nullopt);
 	int Stop(IDemoRecorder::EStopMode Mode, const char *pTargetFilename = "") override;
 
 	void AddDemoMarker();
@@ -65,6 +65,8 @@ public:
 
 class CDemoPlayer : public IDemoPlayer
 {
+	friend class CDemoEditor;
+
 public:
 	class IListener
 	{
