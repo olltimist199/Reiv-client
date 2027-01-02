@@ -59,12 +59,38 @@ CDemoRecorder::~CDemoRecorder()
 	dbg_assert(m_File == nullptr, "Demo recorder was not stopped");
 }
 
+// Copy only the embedded map range, not the demo chunks following it.
+static bool CopyDemoMapRange(IOHANDLE Source, IOHANDLE Destination, int64_t Offset, unsigned Size)
+{
+	const int64_t OriginalOffset = io_tell(Source);
+	if(OriginalOffset < 0)
+		return false;
+
+	bool Success = io_seek(Source, Offset, EIoSeekOrigin::START) == 0;
+	unsigned char aBuffer[64 * 1024];
+	while(Success && Size > 0)
+	{
+		const unsigned ChunkSize = std::min(Size, (unsigned)sizeof(aBuffer));
+		Success = io_read(Source, aBuffer, ChunkSize) == ChunkSize &&
+			  io_write(Destination, aBuffer, ChunkSize) == ChunkSize;
+		if(Success)
+			Size -= ChunkSize;
+	}
+	if(io_seek(Source, OriginalOffset, EIoSeekOrigin::START) != 0)
+		Success = false;
+	return Success;
+}
+
 // Record
-int CDemoRecorder::Start(IStorage *pStorage, const char *pFilename, const char *pNetVersion, const char *pMap, const SHA256_DIGEST &Sha256, unsigned Crc, const char *pType, unsigned MapSize, unsigned char *pMapData, IOHANDLE MapFile, DEMOFUNC_FILTER pfnFilter, void *pUser)
+int CDemoRecorder::Start(IStorage *pStorage, const char *pFilename, const char *pNetVersion, const char *pMap, const SHA256_DIGEST &Sha256, unsigned Crc, const char *pType, unsigned MapSize, unsigned char *pMapData, IOHANDLE MapFile, DEMOFUNC_FILTER pfnFilter, void *pUser, std::optional<int64_t> MapOffset)
 {
 	dbg_assert(m_File == nullptr, "Demo recorder already recording");
 
 	m_pStorage = pStorage;
+
+	// A supplied range uses MapSize and must borrow a valid source handle.
+	if(MapOffset && (!MapFile || pMapData || *MapOffset < 0))
+		return -1;
 
 	if(!str_valid_filename(fs_filename(pFilename)))
 	{
@@ -81,7 +107,7 @@ int CDemoRecorder::Start(IStorage *pStorage, const char *pFilename, const char *
 
 	bool CloseMapFile = false;
 
-	if(MapFile)
+	if(MapFile && !MapOffset)
 		io_seek(MapFile, 0, EIoSeekOrigin::START);
 
 	char aSha256[SHA256_MAXSTRSIZE];
@@ -122,7 +148,7 @@ int CDemoRecorder::Start(IStorage *pStorage, const char *pFilename, const char *
 	{
 		MapSize = 0;
 	}
-	else if(MapFile)
+	else if(MapFile && !MapOffset)
 	{
 		const int64_t MapFileSize = io_length(MapFile);
 		if(MapFileSize > (int64_t)std::numeric_limits<unsigned>::max())
@@ -168,6 +194,16 @@ int CDemoRecorder::Start(IStorage *pStorage, const char *pFilename, const char *
 	else if(pMapData)
 	{
 		io_write(DemoFile, pMapData, MapSize);
+	}
+	else if(MapOffset)
+	{
+		if(!CopyDemoMapRange(MapFile, DemoFile, *MapOffset, MapSize) || io_flush(DemoFile) != 0 || io_error(DemoFile))
+		{
+			log_error_color(DEMO_PRINT_COLOR, "demo_recorder", "Failed to copy embedded map '%s'", pMap);
+			io_close(DemoFile);
+			pStorage->RemoveFile(pFilename, IStorage::TYPE_SAVE);
+			return -1;
+		}
 	}
 	else
 	{
@@ -1394,16 +1430,32 @@ bool CDemoEditor::Slice(const char *pDemo, const char *pDst, int StartTick, int 
 	if(!Sha256.has_value())
 	{
 		log_error_color(DEMO_PRINT_COLOR, "demo/slice", "Failed to start demo slicing because map SHA256 could not be determined.");
+		DemoPlayer.Stop();
 		return false;
 	}
 
+	// Write to a unique temporary destination next to the requested output. This
+	// keeps the source readable even if the destination aliases it and avoids
+	// truncating an existing destination before the embedded map has been copied.
+	char aUuid[UUID_MAXSTRSIZE], aTempFilename[IO_MAX_PATH_LENGTH];
+	FormatUuid(RandomUuid(), aUuid, sizeof(aUuid));
+	if(!str_valid_filename(fs_filename(pDst)) ||
+		str_length(pDst) + str_length(aUuid) + sizeof(".slice-.tmp") > sizeof(aTempFilename))
+	{
+		DemoPlayer.Stop();
+		return false;
+	}
+	str_format(aTempFilename, sizeof(aTempFilename), "%s.slice-%s.tmp", pDst, aUuid);
+
 	CDemoRecorder DemoRecorder(DemoPlayer.IsSixup() ? m_pSnapshotDeltaSixup : m_pSnapshotDelta);
-	unsigned char *pMapData = DemoPlayer.GetMapData(m_pStorage);
-	const int Result = DemoRecorder.Start(m_pStorage, pDst, pInfo->m_Header.m_aNetversion, pMapInfo->m_aName, Sha256.value(), pMapInfo->m_Crc, pInfo->m_Header.m_aType, pMapInfo->m_Size, pMapData, nullptr, pfnFilter, pUser) == -1;
-	free(pMapData);
+	// Keep mapless demos on the existing local-map lookup path. Otherwise borrow
+	// the already open demo and copy its embedded map in bounded chunks.
+	const bool HasEmbeddedMap = pMapInfo->m_Size != 0;
+	const int Result = DemoRecorder.Start(m_pStorage, aTempFilename, pInfo->m_Header.m_aNetversion, pMapInfo->m_aName, Sha256.value(), pMapInfo->m_Crc, pInfo->m_Header.m_aType, pMapInfo->m_Size, nullptr, HasEmbeddedMap ? DemoPlayer.m_File : nullptr, pfnFilter, pUser, HasEmbeddedMap ? std::optional<int64_t>(DemoPlayer.m_MapOffset) : std::nullopt);
 	if(Result != 0)
 	{
 		DemoPlayer.Stop();
+		m_pStorage->RemoveFile(aTempFilename, IStorage::TYPE_SAVE);
 		return false;
 	}
 
@@ -1435,6 +1487,9 @@ bool CDemoEditor::Slice(const char *pDemo, const char *pDst, int StartTick, int 
 	}
 
 	DemoPlayer.Stop();
-	DemoRecorder.Stop(IDemoRecorder::EStopMode::KEEP_FILE);
-	return true;
+	if(DemoRecorder.Stop(IDemoRecorder::EStopMode::KEEP_FILE) == 0 &&
+		m_pStorage->RenameFile(aTempFilename, pDst, IStorage::TYPE_SAVE))
+		return true;
+	m_pStorage->RemoveFile(aTempFilename, IStorage::TYPE_SAVE);
+	return false;
 }
