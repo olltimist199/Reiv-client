@@ -8,6 +8,7 @@
 #include <engine/image.h>
 
 #include <cstdlib>
+#include <vector>
 
 bool ConvertToRgba(uint8_t *pDest, const CImageInfo &SourceImage)
 {
@@ -273,55 +274,56 @@ static float CubicHermite(float A, float B, float C, float D, float t)
 	return (a * t * t * t) + (b * t * t) + (c * t) + d;
 }
 
-static void GetPixelClamped(const uint8_t *pSourceImage, int x, int y, uint32_t W, uint32_t H, size_t BPP, uint8_t aSample[4])
+struct SBicubicAxisSample
 {
-	x = std::clamp<int>(x, 0, (int)W - 1);
-	y = std::clamp<int>(y, 0, (int)H - 1);
+	int m_aIndices[4];
+	float m_Fraction;
+};
 
-	mem_copy(aSample, &pSourceImage[x * BPP + (W * BPP * y)], BPP);
-}
-
-static void SampleBicubic(const uint8_t *pSourceImage, float u, float v, uint32_t W, uint32_t H, size_t BPP, uint8_t aSample[4])
+static SBicubicAxisSample BicubicAxisSample(float Coordinate, uint32_t Size)
 {
-	float X = (u * W) - 0.5f;
-	const int RoundedX = (int)X;
-	const float FractionX = X - std::floor(X);
-
-	float Y = (v * H) - 0.5f;
-	const int RoundedY = (int)Y;
-	const float FractionY = Y - std::floor(Y);
-
-	uint8_t aaaSamples[4][4][4];
-	for(int y = 0; y < 4; ++y)
-	{
-		for(int x = 0; x < 4; ++x)
-		{
-			GetPixelClamped(pSourceImage, RoundedX + x - 1, RoundedY + y - 1, W, H, BPP, aaaSamples[x][y]);
-		}
-	}
-
-	for(size_t i = 0; i < BPP; i++)
-	{
-		float aRows[4];
-		for(int y = 0; y < 4; ++y)
-		{
-			aRows[y] = CubicHermite(aaaSamples[0][y][i], aaaSamples[1][y][i], aaaSamples[2][y][i], aaaSamples[3][y][i], FractionX);
-		}
-		aSample[i] = (uint8_t)std::clamp<float>(CubicHermite(aRows[0], aRows[1], aRows[2], aRows[3], FractionY), 0.0f, 255.0f);
-	}
+	const float Position = (Coordinate * Size) - 0.5f;
+	const int Rounded = (int)Position;
+	SBicubicAxisSample Sample;
+	Sample.m_Fraction = Position - std::floor(Position);
+	for(int i = 0; i < 4; i++)
+		Sample.m_aIndices[i] = std::clamp<int>(Rounded + i - 1, 0, (int)Size - 1);
+	return Sample;
 }
 
 static void ResizeImage(const uint8_t *pSourceImage, uint32_t SW, uint32_t SH, uint8_t *pDestinationImage, uint32_t W, uint32_t H, size_t BPP)
 {
-	for(int y = 0; y < (int)H; ++y)
+	// Horizontal sample coordinates are identical for every output row.
+	std::vector<SBicubicAxisSample> vXSamples;
+	vXSamples.reserve(W);
+	for(uint32_t x = 0; x < W; ++x)
+		vXSamples.push_back(BicubicAxisSample(W == 1 ? 0.5f : (float)x / (float)(W - 1), SW));
+
+	for(uint32_t y = 0; y < H; ++y)
 	{
-		float v = (float)y / (float)(H - 1);
-		for(int x = 0; x < (int)W; ++x)
+		const SBicubicAxisSample YSample = BicubicAxisSample(H == 1 ? 0.5f : (float)y / (float)(H - 1), SH);
+		const uint8_t *apSrcRows[4];
+		for(int i = 0; i < 4; i++)
+			apSrcRows[i] = pSourceImage + (size_t)YSample.m_aIndices[i] * SW * BPP;
+		uint8_t *pDstRow = pDestinationImage + (size_t)y * W * BPP;
+
+		for(uint32_t x = 0; x < W; ++x)
 		{
-			float u = (float)x / (float)(W - 1);
-			uint8_t aSample[4];
-			SampleBicubic(pSourceImage, u, v, SW, SH, BPP, aSample);
-			mem_copy(&pDestinationImage[x * BPP + ((W * BPP) * y)], aSample, BPP);
+			const SBicubicAxisSample &XSample = vXSamples[x];
+			const size_t Offset0 = XSample.m_aIndices[0] * BPP;
+			const size_t Offset1 = XSample.m_aIndices[1] * BPP;
+			const size_t Offset2 = XSample.m_aIndices[2] * BPP;
+			const size_t Offset3 = XSample.m_aIndices[3] * BPP;
+			for(size_t i = 0; i < BPP; i++)
+			{
+				float aRows[4];
+				for(int Row = 0; Row < 4; Row++)
+				{
+					const uint8_t *pRow = apSrcRows[Row];
+					aRows[Row] = CubicHermite(pRow[Offset0 + i], pRow[Offset1 + i], pRow[Offset2 + i], pRow[Offset3 + i], XSample.m_Fraction);
+				}
+				pDstRow[x * BPP + i] = (uint8_t)std::clamp<float>(CubicHermite(aRows[0], aRows[1], aRows[2], aRows[3], YSample.m_Fraction), 0.0f, 255.0f);
+			}
 		}
 	}
 }
