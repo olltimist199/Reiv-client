@@ -460,28 +460,35 @@ private:
 
 	void Grow(const unsigned char *pIn, unsigned char *pOut, int w, int h, int OutlineCount) const
 	{
-		for(int y = 0; y < h; y++)
+		// Accumulate each nonzero kernel tap over its valid rectangle. The mask
+		// depends only on the offset, not on the glyph pixel.
+		mem_copy(pOut, pIn, (size_t)w * h);
+		for(int sy = -OutlineCount; sy <= OutlineCount; sy++)
 		{
-			for(int x = 0; x < w; x++)
+			const int StartY = std::max(0, -sy);
+			const int EndY = std::min(h, h - sy);
+			for(int sx = -OutlineCount; sx <= OutlineCount; sx++)
 			{
-				int c = pIn[y * w + x];
-
-				for(int sy = -OutlineCount; sy <= OutlineCount; sy++)
+				const float Mask = 1.f - std::clamp(length(vec2(sx, sy)) - OutlineCount, 0.f, 1.f);
+				if(Mask == 0.f || (sx == 0 && sy == 0))
+					continue;
+				const int StartX = std::max(0, -sx);
+				const int EndX = std::min(w, w - sx);
+				for(int y = StartY; y < EndY; y++)
 				{
-					for(int sx = -OutlineCount; sx <= OutlineCount; sx++)
+					const unsigned char *pSrcRow = pIn + (y + sy) * w;
+					unsigned char *pDstRow = pOut + y * w;
+					if(Mask == 1.f)
 					{
-						int GetX = x + sx;
-						int GetY = y + sy;
-						if(GetX >= 0 && GetY >= 0 && GetX < w && GetY < h)
-						{
-							int Index = GetY * w + GetX;
-							float Mask = 1.f - std::clamp(length(vec2(sx, sy)) - OutlineCount, 0.f, 1.f);
-							c = std::max(c, (int)(pIn[Index] * Mask));
-						}
+						for(int x = StartX; x < EndX; x++)
+							pDstRow[x] = std::max(pDstRow[x], pSrcRow[x + sx]);
+					}
+					else
+					{
+						for(int x = StartX; x < EndX; x++)
+							pDstRow[x] = std::max<int>(pDstRow[x], (int)(pSrcRow[x + sx] * Mask));
 					}
 				}
-
-				pOut[y * w + x] = c;
 			}
 		}
 	}
