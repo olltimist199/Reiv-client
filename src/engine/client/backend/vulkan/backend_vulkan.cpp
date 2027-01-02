@@ -154,8 +154,7 @@ class CCommandProcessorFragment_Vulkan : public CCommandProcessorFragment_GLBase
 				size_t ExtraSizeAlign = m_OffsetInHeap % AllocAlignment;
 				if(ExtraSizeAlign != 0)
 					ExtraSizeAlign = AllocAlignment - ExtraSizeAlign;
-				size_t RealAllocSize = AllocSize + ExtraSizeAlign;
-				return m_AllocationSize >= RealAllocSize;
+				return ExtraSizeAlign <= m_AllocationSize && AllocSize <= m_AllocationSize - ExtraSizeAlign;
 			}
 		};
 
@@ -199,8 +198,8 @@ class CCommandProcessorFragment_Vulkan : public CCommandProcessorFragment_GLBase
 			}
 			else
 			{
-				// check if there is enough space in this instance
-				if(!m_Elements.begin()->CanFitAllocation(AllocSize, AllocAlignment))
+				// The largest block may be poorly aligned while a smaller block fits.
+				if(m_Elements.begin()->m_AllocationSize < AllocSize)
 				{
 					return false;
 				}
@@ -221,6 +220,9 @@ class CCommandProcessorFragment_Vulkan : public CCommandProcessorFragment_GLBase
 							break;
 						}
 					}
+
+					if(FoundEl == m_Elements.rend())
+						return false;
 
 					auto TopEl = *FoundEl;
 					m_Elements.erase(TopEl.m_pElementInHeap->m_InQueue);
