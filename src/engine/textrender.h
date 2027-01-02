@@ -176,8 +176,8 @@ struct STextContainerUsages
 struct STextContainerIndex
 {
 	int m_Index;
-	std::shared_ptr<STextContainerUsages> m_UseCount =
-		std::make_shared<STextContainerUsages>(STextContainerUsages());
+	// A usage token is only needed after a container is created.
+	std::shared_ptr<STextContainerUsages> m_UseCount;
 
 	STextContainerIndex() { Reset(); }
 	bool Valid() const { return m_Index >= 0; }
