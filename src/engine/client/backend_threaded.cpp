@@ -78,6 +78,7 @@ void CGraphicsBackend_Threaded::StartProcessor(ICommandProcessor *pProcessor)
 	m_pProcessor = pProcessor;
 #if !defined(CONF_PLATFORM_EMSCRIPTEN)
 	std::unique_lock<std::mutex> Lock(m_BufferSwapMutex);
+	m_Started = false;
 	m_pThread = thread_init(ThreadFunc, this, "Graphics thread");
 	// wait for the thread to start
 	m_BufferSwapCond.wait(Lock, [this]() -> bool { return m_Started; });
@@ -87,17 +88,19 @@ void CGraphicsBackend_Threaded::StartProcessor(ICommandProcessor *pProcessor)
 void CGraphicsBackend_Threaded::StopProcessor()
 {
 	dbg_assert(!m_Shutdown, "Processor was already shut down.");
-	m_Shutdown = true;
 #if defined(CONF_PLATFORM_EMSCRIPTEN)
-	m_Warning = m_pProcessor->GetWarning();
+	m_Shutdown = true;
 #else
+	// Finish pending commands before terminating the worker.
+	WaitForIdle();
 	{
 		std::unique_lock<std::mutex> Lock(m_BufferSwapMutex);
-		m_Warning = m_pProcessor->GetWarning();
+		m_Shutdown = true;
 		m_BufferSwapCond.notify_all();
 	}
 	thread_wait(m_pThread);
 #endif
+	m_Warning = m_pProcessor->GetWarning();
 }
 
 void CGraphicsBackend_Threaded::RunBuffer(CCommandBuffer *pBuffer)
