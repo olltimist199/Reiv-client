@@ -3479,6 +3479,7 @@ void CClient::Run()
 
 		bool Inactive = false;
 		bool WaitingForGraphics = false;
+		bool WaitingForMenuFrame = false;
 		int64_t WakeTime = std::numeric_limits<int64_t>::max();
 
 		// render
@@ -3617,6 +3618,19 @@ void CClient::Run()
 				if(State() == IClient::STATE_ONLINE && m_aPredTick[g_Config.m_ClDummy] > 0 && !Inactive)
 					WakeTime = std::min(WakeTime, Now + (m_aPredTick[g_Config.m_ClDummy] * time_freq() / GameTickSpeed() - m_PredictedTime.Get(Now)));
 			}
+			else if(MenuFps && GfxRefreshRate && !WaitingForGraphics && State() == IClient::STATE_OFFLINE)
+			{
+				// The offline menu is already render-limited. Avoid spinning the unrestricted
+				// update loop between frames, with an input polling interval target of 4 ms.
+				WaitingForMenuFrame = true;
+				WakeTime = Now + time_freq() / 250;
+				if(IsRenderActive)
+				{
+					const int64_t RenderWakeTime = std::max(NextRenderTime, m_LastRenderTime + MenuFrameInterval);
+					if(RenderWakeTime > Now)
+						WakeTime = std::min(WakeTime, RenderWakeTime);
+				}
+			}
 		}
 
 		AutoScreenshot_Cleanup();
@@ -3637,6 +3651,12 @@ void CClient::Run()
 			{
 				// Without focus, save power by not waking up for packets.
 				std::this_thread::sleep_for(WaitTime);
+			}
+			else if(WaitingForMenuFrame)
+			{
+				// Network packets can still wake the menu immediately. No busy wait is needed.
+				if(WaitTime > 0ns)
+					net_socket_read_wait(m_aNetClient[CONN_MAIN].m_Socket, WaitTime);
 			}
 			else
 			{
